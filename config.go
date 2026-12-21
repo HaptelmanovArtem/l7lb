@@ -6,8 +6,8 @@ type L7TransportConfig struct {
 }
 
 type l7TargetAddress struct {
-	schema string
-	addr   string
+	addr string
+	port int
 }
 
 type l7TransportConfigInternal struct {

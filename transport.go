@@ -3,10 +3,18 @@ package l7lb
 import (
 	"fmt"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync/atomic"
 )
+
+const supportedSchema = "http"
+
+var portMap = map[string]string{
+	"http": "80",
+}
 
 type L7Transport struct {
 	hosts  []string
@@ -36,7 +44,16 @@ func NewL7Transport(hosts []string, next http.RoundTripper, cfg L7TransportConfi
 				panic(err)
 			}
 
-			addresses[i] = buildL7TargetAddress(url)
+			if url.Scheme != supportedSchema {
+				continue
+			}
+
+			target, err := buildL7TargetAddress(url)
+			if err != nil {
+				return nil, err
+			}
+
+			addresses[i] = target
 		}
 	}
 
@@ -54,14 +71,22 @@ func NewL7Transport(hosts []string, next http.RoundTripper, cfg L7TransportConfi
 }
 
 func (t *L7Transport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if !t.config.enabled {
+	if !t.config.enabled || req.URL.Scheme != supportedSchema {
 		return t.next.RoundTrip(req)
 	}
 
-	target := buildL7TargetAddress(req.URL)
+	target, err := buildL7TargetAddress(req.URL)
+	if err != nil {
+		req.Body.Close()
+		return nil, err
+	}
+
 	found := false
 	for _, addr := range t.config.addresses {
-		found = addr.addr == target.addr && addr.schema == target.schema
+		if addr.addr == target.addr && addr.port == target.port {
+			found = true
+			break
+		}
 	}
 
 	if !found {
@@ -89,10 +114,23 @@ func (t *L7Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.next.RoundTrip(newReq)
 }
 
-func buildL7TargetAddress(url *url.URL) *l7TargetAddress {
+func buildL7TargetAddress(url *url.URL) (*l7TargetAddress, error) {
+	host, port, err := net.SplitHostPort(url.Host)
+	if err != nil {
+		return nil, err
+	}
+
+	if port == "" {
+		port = portMap[url.Scheme]
+	}
+
+	p, err := strconv.Atoi(port)
+	if err != nil {
+		return nil, err
+	}
 
 	return &l7TargetAddress{
-		schema: url.Scheme,
-		addr:   url.Hostname(),
-	}
+		addr: host,
+		port: p,
+	}, nil
 }
