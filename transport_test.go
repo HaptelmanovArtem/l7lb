@@ -1,10 +1,10 @@
 package l7lb
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -37,7 +37,7 @@ func TestL7RoundTrip(t *testing.T) {
 		hosts[i] = host
 	}
 
-	l7transport, _ := NewL7Transport(hosts, http.DefaultTransport, L7TransportConfig{
+	l7transport, _ := NewL7Transport(http.DefaultTransport, L7TransportConfig{
 		Enabled: true,
 	})
 	client := &http.Client{
@@ -66,45 +66,15 @@ func TestL7RoundTrip(t *testing.T) {
 	}
 }
 
-func TestL7RoundTripConstructor(t *testing.T) {
-	_, err := NewL7Transport([]string{}, http.DefaultTransport, L7TransportConfig{
-		Enabled: true,
-	})
-	if err == nil {
-		t.Fatalf("Can't create L7 transport with empty hosts")
-	}
-
-	_, err = NewL7Transport(nil, http.DefaultTransport, L7TransportConfig{
-		Enabled: true,
-	})
-	if err == nil {
-		t.Fatalf("Can't create L7 transport with nil hosts")
-	}
-
-	_, err = NewL7Transport([]string{"http://test"}, nil, L7TransportConfig{
-		Enabled: true,
-	})
-	if err != nil {
-		t.Fatalf("L7 should be created with nil next roundtripper")
-	}
-}
-
 func TestL7RoundTripDoesntChangeRequestExceptHost(t *testing.T) {
 	var got *http.Request
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 
-		got = r.Clone(context.Background())
-
-		w.Header().Set("content-type", "plain/text")
-		w.WriteHeader(http.StatusOK)
-
-		w.Write([]byte("Hello world"))
-	}))
-
-	serverHost, _ := strings.CutPrefix(server.URL, "http://")
-
-	l7transport, _ := NewL7Transport([]string{serverHost}, http.DefaultTransport, L7TransportConfig{
+	l7transport, _ := NewL7Transport(http.DefaultTransport, L7TransportConfig{
 		Enabled: true,
+		IncludedHosts: []string{
+			"http://localhost",
+			"http://localhost:2020",
+		},
 	})
 	client := &http.Client{
 		Transport: l7transport,
@@ -140,5 +110,36 @@ func TestL7RoundTripDoesntChangeRequestExceptHost(t *testing.T) {
 
 	if req.URL.Host != "echo" {
 		t.Errorf("caller's URL host changed to %q", req.URL.Host)
+	}
+}
+
+func TestL7TargetAddress(t *testing.T) {
+	data := map[string]l7ConnKey{
+		"http://localhost": {
+			addr: "localhost",
+			port: "80",
+		},
+		"http://google.com": {
+			addr: "google.com",
+			port: "80",
+		},
+		"http://127.0.0.1:2232": {
+			addr: "127.0.0.1",
+			port: "2232",
+		},
+	}
+
+	for k, v := range data {
+		url, _ := url.Parse(k)
+
+		res := buildL7ConnectionKey(url)
+
+		if res.addr != v.addr {
+			t.Errorf("expected %s, received %s", v.addr, res.addr)
+		}
+
+		if res.port != v.port {
+			t.Errorf("expected %s, received %s", v.port, res.port)
+		}
 	}
 }

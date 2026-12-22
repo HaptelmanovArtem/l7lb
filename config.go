@@ -5,12 +5,12 @@ type L7TransportConfig struct {
 	IncludedHosts []string
 }
 
-type l7TargetAddress struct {
+type l7ConnKey struct {
 	addr string
-	port int
+	port string
 }
 
 type l7TransportConfigInternal struct {
 	enabled   bool
-	addresses []*l7TargetAddress
+	addresses []*l7ConnKey
 }
