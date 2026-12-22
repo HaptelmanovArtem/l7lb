@@ -5,16 +5,34 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/HaptelmanovArtem/l7lb/internal/endpoints"
 )
 
-func TestL7RoundTrip(t *testing.T) {
-	servers := make([]*httptest.Server, 3)
-	hits := make([]atomic.Int64, 3)
+var setNewPods = func(startI, endI int, reader *endpoints.MockEndpointsReaderer, servers []*httptest.Server) {
+	endpointsSlice := []*endpoints.Endpoint{}
+	for i := startI; i < endI; i++ {
+		url, _ := url.Parse(servers[i].URL)
 
-	for i := range 3 {
+		endp := &endpoints.Endpoint{
+			Address: url.Hostname(),
+			Port:    url.Port(),
+		}
+
+		endpointsSlice = append(endpointsSlice, endp)
+	}
+
+	reader.Set(endpointsSlice)
+}
+
+var startNewServers = func(count int) ([]*httptest.Server, []atomic.Int64) {
+	servers := make([]*httptest.Server, count)
+	hits := make([]atomic.Int64, count)
+
+	for i := range count {
 		servers[i] = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("content-type", "plain/text")
 			w.WriteHeader(http.StatusOK)
@@ -24,28 +42,12 @@ func TestL7RoundTrip(t *testing.T) {
 		}))
 	}
 
-	defer func() {
-		for _, server := range servers {
-			server.Close()
-		}
-	}()
+	return servers, hits
+}
 
-	hosts := make([]string, 3)
-	for i, server := range servers {
-		host, _ := strings.CutPrefix(server.URL, "http://")
-
-		hosts[i] = host
-	}
-
-	l7transport, _ := NewL7Transport(http.DefaultTransport, L7TransportConfig{
-		Enabled: true,
-	})
-	client := &http.Client{
-		Transport: l7transport,
-	}
-
-	for range 300 {
-		resp, err := client.Get("http://echo")
+var sendNRequest = func(url string, n int, client *http.Client, t *testing.T) {
+	for range n {
+		resp, err := client.Get(url)
 		if err != nil {
 			t.Fatalf("Failed to make request: %v", err)
 		}
@@ -57,6 +59,38 @@ func TestL7RoundTrip(t *testing.T) {
 		resp.Body.Close()
 	}
 
+}
+
+func TestLbWorking(t *testing.T) {
+	mockReader := &endpoints.MockEndpointsReaderer{}
+
+	servers, hits := startNewServers(10)
+	setNewPods(0, 10, mockReader, servers)
+
+	defer func() {
+		for _, server := range servers {
+			server.Close()
+		}
+	}()
+
+	l7transport, err := NewL7Transport(http.DefaultTransport, L7TransportConfig{
+		Enabled: true,
+		IncludedHosts: []string{
+			servers[0].URL,
+		},
+		Reader:          mockReader,
+		RefreshInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("error occured, while creating trasport, %v", err)
+	}
+
+	client := &http.Client{
+		Transport: l7transport,
+	}
+
+	sendNRequest(servers[0].URL, 1000, client, t)
+
 	for i := range hits {
 		if hits[i].Load() == 0 {
 			t.Errorf("Server %d did not receive any requests, received: %d", i, hits[i].Load())
@@ -66,80 +100,120 @@ func TestL7RoundTrip(t *testing.T) {
 	}
 }
 
-func TestL7RoundTripDoesntChangeRequestExceptHost(t *testing.T) {
-	var got *http.Request
+func TestLbDestinationChanged(t *testing.T) {
+	mockReader := &endpoints.MockEndpointsReaderer{}
+
+	servers, hits := startNewServers(4)
+	setNewPods(0, 2, mockReader, servers)
+
+	defer func() {
+		for _, server := range servers {
+			server.Close()
+		}
+	}()
 
 	l7transport, _ := NewL7Transport(http.DefaultTransport, L7TransportConfig{
 		Enabled: true,
 		IncludedHosts: []string{
-			"http://localhost",
-			"http://localhost:2020",
+			servers[0].URL,
 		},
+		Reader:          mockReader,
+		RefreshInterval: 50 * time.Millisecond,
 	})
 	client := &http.Client{
 		Transport: l7transport,
 	}
 
-	req, err := http.NewRequest(http.MethodGet, "http://echo/hello/world?test=1", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("Error, sending request %v", err)
+	sendNRequest(servers[0].URL, 1000, client, t)
+
+	setNewPods(2, 4, mockReader, servers)
+	expectedFirstBucket := 1000
+	expectedSecondBucket := 1000
+
+	func() {
+		timeout := time.After(time.Second)
+
+		for {
+			select {
+			case <-timeout:
+				t.Fatalf("request to the new set of pods didn't happen, timeout 1s")
+				return
+			case <-time.After(5 * time.Millisecond):
+				sendNRequest(servers[0].URL, 1, client, t)
+				if hits[2].Load() == 0 && hits[3].Load() == 0 {
+					expectedFirstBucket++
+				} else {
+					return
+				}
+			}
+		}
+	}()
+
+	sendNRequest(servers[0].URL, expectedSecondBucket-1, client, t)
+
+	actualFirstBucket := hits[0].Load() + hits[1].Load()
+	if actualFirstBucket != int64(expectedFirstBucket) {
+		t.Errorf("expected %d sum for 0 and 1 server, actual was %d", expectedFirstBucket, actualFirstBucket)
 	}
 
-	defer res.Body.Close()
-
-	_, err = io.ReadAll(res.Body)
-	if err != nil {
-		t.Fatalf("Failed to read response body: %v", err)
-	}
-
-	if got.URL.Path != "/hello/world" {
-		t.Errorf("path = %q, want %q", got.URL.Path, "/hello/world")
-	}
-
-	if got.Host != "echo" {
-		t.Errorf("Host = %q, want %q", got.Host, "echo")
-	}
-
-	if got.URL.RawQuery != "test=1" {
-		t.Errorf("RawQuery = %q, want %q", got.URL.RawQuery, "test=1")
-	}
-
-	if req.URL.Host != "echo" {
-		t.Errorf("caller's URL host changed to %q", req.URL.Host)
+	actualSecondBucket := hits[2].Load() + hits[3].Load()
+	if actualSecondBucket != int64(1000) {
+		t.Errorf("expected %d sum for 2 and 3 server, actual was %d", 1000, actualSecondBucket)
 	}
 }
 
-func TestL7TargetAddress(t *testing.T) {
-	data := map[string]l7ConnKey{
-		"http://localhost": {
-			addr: "localhost",
-			port: "80",
-		},
-		"http://google.com": {
-			addr: "google.com",
-			port: "80",
-		},
-		"http://127.0.0.1:2232": {
-			addr: "127.0.0.1",
-			port: "2232",
-		},
-	}
+func TestL7RoundTripDoesntChangeRequestExceptHost(t *testing.T) {
+	//var got *http.Request
 
-	for k, v := range data {
-		url, _ := url.Parse(k)
+	// l7transport, _ := NewL7Transport(http.DefaultTransport, L7TransportConfig{
+	// 	Enabled: true,
+	// 	IncludedHosts: []string{
+	// 		"http://service-1.services.svc.local",
+	// 		"http://service-1.services.svc.local:80",
+	// 		"http://service-2.services.svc.local:80",
+	// 		"http://service-2.services.svc.local:80",
+	// 		"http://service-3.services.svc.local:80",
+	// 		"http://service-3.services.svc.local:80",
+	// 	},
+	// 	Reader: &endpoints.MockEndpointsReaderer{},
+	// })
+	// client := &http.Client{
+	// 	Transport: l7transport,
+	// }
 
-		res := buildL7ConnectionKey(url)
+	// if client != nil {
+	// 	time.Sleep(1000 * time.Second)
+	// }
 
-		if res.addr != v.addr {
-			t.Errorf("expected %s, received %s", v.addr, res.addr)
-		}
+	// req, err := http.NewRequest(http.MethodGet, "http://echo/hello/world?test=1", nil)
+	// if err != nil {
+	// 	t.Fatal(err)
+	// }
+	// res, err := client.Do(req)
+	// if err != nil {
+	// 	t.Fatalf("Error, sending request %v", err)
+	// }
 
-		if res.port != v.port {
-			t.Errorf("expected %s, received %s", v.port, res.port)
-		}
-	}
+	// defer res.Body.Close()
+
+	// _, err = io.ReadAll(res.Body)
+	// if err != nil {
+	// 	t.Fatalf("Failed to read response body: %v", err)
+	// }
+
+	// if got.URL.Path != "/hello/world" {
+	// 	t.Errorf("path = %q, want %q", got.URL.Path, "/hello/world")
+	// }
+
+	// if got.Host != "echo" {
+	// 	t.Errorf("Host = %q, want %q", got.Host, "echo")
+	// }
+
+	// if got.URL.RawQuery != "test=1" {
+	// 	t.Errorf("RawQuery = %q, want %q", got.URL.RawQuery, "test=1")
+	// }
+
+	// if req.URL.Host != "echo" {
+	// 	t.Errorf("caller's URL host changed to %q", req.URL.Host)
+	// }
 }

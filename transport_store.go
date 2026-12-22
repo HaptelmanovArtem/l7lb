@@ -1,48 +1,52 @@
 package l7lb
 
 import (
-	"net/url"
 	"sync"
 	"sync/atomic"
+
+	"github.com/HaptelmanovArtem/l7lb/internal/endpoints"
 )
 
-type l7TargetState struct {
-	targets []*l7Target
-	rwLock  *sync.RWMutex
-}
-
 type l7Target struct {
-	addr url.URL
+	addr string
+	port string
 	used atomic.Uint64
 }
 
 type l7TargetStorage struct {
-	data map[l7ConnKey]l7TargetState
+	data map[l7ConnKey][]*l7Target
+	rw   sync.RWMutex
 }
 
 func (storage *l7TargetStorage) add(ck l7ConnKey) {
+	storage.rw.Lock()
+	defer storage.rw.Unlock()
+
 	_, exist := storage.data[ck]
 	if exist {
 		return
 	}
 
-	storage.data[ck] = l7TargetState{
-		rwLock: &sync.RWMutex{},
-	}
+	storage.data[ck] = []*l7Target{}
 }
 
-func (storage *l7TargetStorage) addTraget(ck l7ConnKey, addr *url.URL) {
-	state, exist := storage.data[ck]
+func (storage *l7TargetStorage) setTargets(ck l7ConnKey, targets []*endpoints.Endpoint) {
+	storage.rw.Lock()
+	defer storage.rw.Unlock()
+
+	_, exist := storage.data[ck]
 	if !exist {
 		panic("no sate exists for the connectionKey")
 	}
 
-	state.rwLock.Lock()
-	defer state.rwLock.Unlock()
+	l7Targets := make([]*l7Target, len(targets))
+	for i, target := range targets {
+		l7Targets[i] = &l7Target{
+			addr: target.Address,
+			port: target.Port,
+			used: atomic.Uint64{},
+		}
+	}
 
-	state.targets = append(state.targets, &l7Target{
-		addr: *addr,
-		used: atomic.Uint64{},
-	})
-
+	storage.data[ck] = l7Targets
 }
