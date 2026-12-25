@@ -1,15 +1,22 @@
 package l7lb
 
 import (
+	"context"
+	"encoding/json"
+	"flag"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/HaptelmanovArtem/l7lb/internal/endpoints"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/util/homedir"
 )
 
 var setNewPods = func(startI, endI int, reader *endpoints.MockEndpointsReaderer, servers []*httptest.Server) {
@@ -160,6 +167,39 @@ func TestLbDestinationChanged(t *testing.T) {
 	if actualSecondBucket != int64(1000) {
 		t.Errorf("expected %d sum for 2 and 3 server, actual was %d", 1000, actualSecondBucket)
 	}
+}
+
+func TestK8sProviderGetEndpoints(t *testing.T) {
+	var kubeconfig *string
+	if home := homedir.HomeDir(); home != "" {
+		kubeconfig = flag.String("kubeconfig", filepath.Join(home, ".kube", "config"), "(optional) absolute path to the kubeconfig file")
+	} else {
+		kubeconfig = flag.String("kubeconfig", "", "absolute path to the kubeconfig file")
+	}
+	flag.Parse()
+
+	config, err := clientcmd.BuildConfigFromFlags("", *kubeconfig)
+	if err != nil {
+		panic(err.Error())
+	}
+
+	clientset, err := kubernetes.NewForConfig(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	provider, err := endpoints.NewK8sEndpointsProvider(clientset)
+	result, err := provider.Endpoints(context.Background(), "http://echo-service.l7lb.svc.cluster.local")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	jsonB, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Log(string(jsonB))
 }
 
 func TestL7RoundTripDoesntChangeRequestExceptHost(t *testing.T) {

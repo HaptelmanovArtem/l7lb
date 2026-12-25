@@ -17,9 +17,10 @@ spec:
     spec:
       containers:
       - name: echo
-        image: traefik/whoami
+        image: l7lb-echo:dev
+        imagePullPolicy: IfNotPresent
         ports:
-        - containerPort: 80
+        - containerPort: 8080
 ---
 apiVersion: v1
 kind: Service
@@ -36,5 +37,5 @@ spec:
     - name: http 
       protocol: TCP
       port: 80
-      targetPort: 80
+      targetPort: 8080
   
